@@ -11,11 +11,18 @@ Role ids are passed as ``who``. ``viewer`` is accepted as an alias everywhere.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
 import hmac
+import json
 import logging
 import mimetypes
+import os
+import secrets
+import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -160,17 +167,90 @@ def _role(who: str | None, viewer: str | None = None) -> str:
         raise HTTPException(400, t("detail_role")) from None
 
 
+def _b64url_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _b64url_decode(value: str) -> bytes:
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def _oauth_settings() -> tuple[str, str, str] | None:
+    """Return the fixed OAuth client's id, secret, and public base URL when configured."""
+    client_id = os.getenv("MUNCH_OAUTH_CLIENT_ID", "").strip()
+    client_secret = os.getenv("MUNCH_OAUTH_CLIENT_SECRET", "").strip()
+    base_url = os.getenv("MUNCH_OAUTH_BASE_URL", "").strip().rstrip("/")
+    if not (client_id and client_secret and base_url.startswith("https://")):
+        return None
+    return client_id, client_secret, base_url
+
+
+def _oauth_token(payload: dict) -> str:
+    settings = _oauth_settings()
+    if settings is None:
+        raise RuntimeError("OAuth is not configured")
+    body = _b64url_encode(json.dumps(payload, separators=(",", ":"), sort_keys=True).encode())
+    signature = hmac.new(settings[1].encode(), body.encode(), hashlib.sha256).digest()
+    return f"{body}.{_b64url_encode(signature)}"
+
+
+def _oauth_claims(token: str, kind: str) -> dict | None:
+    settings = _oauth_settings()
+    if settings is None:
+        return None
+    try:
+        body, signature = token.split(".", 1)
+        expected = hmac.new(settings[1].encode(), body.encode(), hashlib.sha256).digest()
+        if not hmac.compare_digest(_b64url_decode(signature), expected):
+            return None
+        claims = json.loads(_b64url_decode(body))
+        if claims.get("typ") != kind or float(claims.get("exp", 0)) < time.time():
+            return None
+        return claims
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+def _oauth_redirect_allowed(uri: str) -> bool:
+    try:
+        parsed = urlparse(uri)
+    except ValueError:
+        return False
+    host = (parsed.hostname or "").lower()
+    return (parsed.scheme == "https" and not parsed.username and not parsed.password
+            and (host == "chatgpt.com" or host.endswith(".chatgpt.com")
+                 or host == "openai.com" or host.endswith(".openai.com")))
+
+
+def _oauth_access_ok(token: str) -> bool:
+    claims = _oauth_claims(token, "access")
+    return bool(claims and claims.get("client_id") == _oauth_settings()[0])
+
+
+def _oauth_resource_metadata_url() -> str | None:
+    settings = _oauth_settings()
+    return None if settings is None else f"{settings[2]}/.well-known/oauth-protected-resource/mcp"
+
+
 def _token_ok(header: str | None) -> bool:
-    token = config.get().server_token
-    if not token:
-        return True
+    server_token = config.get().server_token
     scheme, _, given = (header or "").partition(" ")
-    return scheme.lower() == "bearer" and hmac.compare_digest(given.strip(), token)
+    if scheme.lower() != "bearer" or not given.strip():
+        return not server_token and _oauth_settings() is None
+    supplied = given.strip()
+    if server_token and hmac.compare_digest(supplied, server_token):
+        return True
+    return _oauth_access_ok(supplied)
+
+
+def _auth_headers() -> dict[str, str] | None:
+    metadata = _oauth_resource_metadata_url()
+    return None if metadata is None else {"WWW-Authenticate": f'Bearer resource_metadata="{metadata}"'}
 
 
 def auth(request: Request) -> None:
     if not _token_ok(request.headers.get("authorization")):
-        raise HTTPException(401, t("detail_token"))
+        raise HTTPException(401, t("detail_token"), headers=_auth_headers())
 
 
 class _McpAuth:
@@ -183,7 +263,8 @@ class _McpAuth:
         if scope["type"] == "http":
             headers = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
             if not _token_ok(headers.get("authorization")):
-                await JSONResponse({"detail": t("detail_token")}, status_code=401)(scope, receive, send)
+                await JSONResponse({"detail": t("detail_token")}, status_code=401,
+                                   headers=_auth_headers())(scope, receive, send)
                 return
         await self.app(scope, receive, send)
 
@@ -222,6 +303,122 @@ def create_app(*, scheduler: bool = True, with_mcp: bool = True) -> FastAPI:
     @app.get("/api/health")
     def health():
         return {"ok": True, "version": __version__, "now": clock.now()}
+
+    @app.get("/.well-known/oauth-authorization-server", include_in_schema=False)
+    def oauth_authorization_metadata():
+        settings = _oauth_settings()
+        if settings is None:
+            raise HTTPException(404, "OAuth is not configured")
+        base_url = settings[2]
+        return {
+            "issuer": base_url,
+            "authorization_endpoint": f"{base_url}/authorize",
+            "token_endpoint": f"{base_url}/token",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+            "scopes_supported": ["mcp"],
+        }
+
+    @app.get("/.well-known/oauth-protected-resource", include_in_schema=False)
+    @app.get("/.well-known/oauth-protected-resource/mcp", include_in_schema=False)
+    def oauth_resource_metadata():
+        settings = _oauth_settings()
+        if settings is None:
+            raise HTTPException(404, "OAuth is not configured")
+        base_url = settings[2]
+        return {
+            "resource": f"{base_url}/mcp",
+            "authorization_servers": [base_url],
+            "bearer_methods_supported": ["header"],
+            "scopes_supported": ["mcp"],
+        }
+
+    @app.get("/authorize", include_in_schema=False)
+    def oauth_authorize(client_id: str, redirect_uri: str, response_type: str = "code",
+                        scope: str = "mcp", state: str | None = None,
+                        code_challenge: str | None = None,
+                        code_challenge_method: str | None = None,
+                        resource: str | None = None):
+        settings = _oauth_settings()
+        if settings is None:
+            raise HTTPException(404, "OAuth is not configured")
+        if client_id != settings[0] or response_type != "code":
+            raise HTTPException(400, "invalid_request")
+        if not _oauth_redirect_allowed(redirect_uri):
+            raise HTTPException(400, "invalid_redirect_uri")
+        if not code_challenge or code_challenge_method != "S256":
+            raise HTTPException(400, "PKCE with S256 is required")
+        now = int(time.time())
+        code = _oauth_token({
+            "typ": "code", "iat": now, "exp": now + 300, "jti": secrets.token_urlsafe(16),
+            "client_id": client_id, "redirect_uri": redirect_uri, "scope": scope or "mcp",
+            "challenge": code_challenge, "resource": resource or f"{settings[2]}/mcp",
+        })
+        query = {"code": code}
+        if state is not None:
+            query["state"] = state
+        separator = "&" if "?" in redirect_uri else "?"
+        return RedirectResponse(f"{redirect_uri}{separator}{urlencode(query)}", status_code=302)
+
+    @app.post("/token", include_in_schema=False)
+    async def oauth_exchange(request: Request):
+        settings = _oauth_settings()
+        if settings is None:
+            raise HTTPException(404, "OAuth is not configured")
+        raw = (await request.body()).decode(errors="replace")
+        form = {key: values[-1] for key, values in parse_qs(raw, keep_blank_values=True).items()}
+
+        client_id = form.get("client_id", "")
+        client_secret = form.get("client_secret", "")
+        authorization = request.headers.get("authorization", "")
+        if authorization.lower().startswith("basic "):
+            try:
+                decoded = base64.b64decode(authorization.split(None, 1)[1]).decode()
+                client_id, client_secret = decoded.split(":", 1)
+            except (ValueError, UnicodeDecodeError):
+                raise HTTPException(401, "invalid_client") from None
+        if not (hmac.compare_digest(client_id, settings[0])
+                and hmac.compare_digest(client_secret, settings[1])):
+            raise HTTPException(401, "invalid_client")
+
+        grant_type = form.get("grant_type")
+        if grant_type == "authorization_code":
+            claims = _oauth_claims(form.get("code", ""), "code")
+            if claims is None:
+                raise HTTPException(400, "invalid_grant")
+            if (claims.get("client_id") != client_id
+                    or claims.get("redirect_uri") != form.get("redirect_uri")):
+                raise HTTPException(400, "invalid_grant")
+            verifier = form.get("code_verifier", "")
+            challenge = _b64url_encode(hashlib.sha256(verifier.encode()).digest())
+            if not hmac.compare_digest(challenge, str(claims.get("challenge", ""))):
+                raise HTTPException(400, "invalid_grant")
+            scope = str(claims.get("scope") or "mcp")
+            resource = str(claims.get("resource") or f"{settings[2]}/mcp")
+        elif grant_type == "refresh_token":
+            claims = _oauth_claims(form.get("refresh_token", ""), "refresh")
+            if claims is None or claims.get("client_id") != client_id:
+                raise HTTPException(400, "invalid_grant")
+            scope = str(claims.get("scope") or "mcp")
+            resource = str(claims.get("resource") or f"{settings[2]}/mcp")
+        else:
+            raise HTTPException(400, "unsupported_grant_type")
+
+        now = int(time.time())
+        access_token = _oauth_token({
+            "typ": "access", "iat": now, "exp": now + 3600, "jti": secrets.token_urlsafe(16),
+            "client_id": client_id, "scope": scope, "aud": resource,
+        })
+        refresh_token = _oauth_token({
+            "typ": "refresh", "iat": now, "exp": now + 30 * 86400, "jti": secrets.token_urlsafe(16),
+            "client_id": client_id, "scope": scope, "resource": resource,
+        })
+        return {
+            "access_token": access_token, "token_type": "Bearer", "expires_in": 3600,
+            "refresh_token": refresh_token, "scope": scope,
+        }
 
     @app.get("/api/roles", dependencies=guarded)
     def roles_list():
